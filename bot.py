@@ -445,6 +445,29 @@ def shopping_list():
 
 
 # ---------- обработка ----------
+def bind_admin(frm):
+    """Запоминает получателя заказов по его @username при любом действии в боте."""
+    if admin_id() is None and (frm.get("username") or "").lower() == ADMIN_USERNAME.lower():
+        with db:
+            db.execute("REPLACE INTO settings VALUES('admin',?)", (str(frm["id"]),))
+        print("Получатель заказов подключён: @%s" % ADMIN_USERNAME)
+        send(frm["id"], "✅ Готово! Ты получатель заказов, новые заказы будут приходить сюда.")
+        deliver_orders()
+
+
+def open_orders():
+    return db.execute("SELECT * FROM orders WHERE status IN ('new','ok') ORDER BY id").fetchall()
+
+
+def admin_panel(uid):
+    n = len(open_orders())
+    send(uid, "👑 <b>Ты получатель заказов</b>\n\nНовые заказы приходят сюда сами, с кнопками "
+              "«Принять» и «Отменить».\n\nОткрытых заказов сейчас: <b>%d</b>" % n,
+         [[btn("📦 Показать открытые заказы", "orders")],
+          [btn("🛍 Что купить (общий список)", "list")],
+          [btn("🥤 Открыть витрину", "new")]])
+
+
 def on_message(m):
     if m["chat"]["type"] != "private" or "from" not in m:
         return
@@ -452,13 +475,7 @@ def on_message(m):
     text = (m.get("text") or "").strip()
     u = get_user(uid)
 
-    if (admin_id() is None and text.startswith("/start")
-            and (frm.get("username") or "").lower() == ADMIN_USERNAME.lower()):
-        with db:
-            db.execute("REPLACE INTO settings VALUES('admin',?)", (str(uid),))
-        send(uid, "👋 Готово, заказы будут приходить сюда.\n/list — общий список по открытым заказам")
-        deliver_orders()
-
+    bind_admin(frm)
     if text == "/list" and uid == admin_id():
         send(uid, shopping_list())
         return
@@ -468,6 +485,9 @@ def on_message(m):
         save_user(u)
         if text == "/cart":
             show(uid, None, *cart(u))
+        elif uid == admin_id() and text != "/shop":
+            clean(uid)
+            admin_panel(uid)
         else:
             storefront(uid, u)
         return
@@ -497,10 +517,22 @@ def on_callback(q, draw=True):
     u = get_user(uid)
     has_items = bool(u["cart"] or u["wishes"])
     act, _, arg = data.partition(":")
-    if act not in ("st", "new"):      # сообщения о заказах не удаляем
+    bind_admin(frm)
+    if act not in ("st", "new", "orders", "list"):      # сообщения о заказах не удаляем
         track(uid, msg_id)
 
-    if act == "st":
+    if act in ("orders", "list"):
+        if uid != admin_id():
+            note = "Нет доступа"
+        elif act == "list":
+            send(uid, shopping_list())
+        else:
+            found = open_orders()
+            for o in found[-20:]:
+                send(uid, order_text(o), order_rows(o))
+            if not found:
+                note = "Открытых заказов нет"
+    elif act == "st":
         note = change_status(uid, msg_id, arg)
     elif act in ("add", "sub") and arg in PRODUCTS:
         n = u["cart"].get(arg, 0) + (1 if act == "add" else -1)
@@ -539,9 +571,14 @@ def on_callback(q, draw=True):
     elif act == "send" and has_items:
         text = cart_text(u) + ("\n💬 " + html.escape(u["comment"]) if u["comment"] else "")
         oid = create_order(u, frm)
-        send(uid, "🎉 <b>Заказ №%d оформлен!</b>\n\n%s\n\nНапишу, когда его примут." % (oid, text),
-             [[btn("🛍 Новый заказ", "new")]])
         deliver_orders()
+        if get_order(oid)["sent"]:
+            info = "✅ Передал @%s. Напишу, когда заказ примут." % ADMIN_USERNAME
+        else:
+            info = ("⏳ Заказ сохранён, но @%s ещё не подключился к боту. "
+                    "Передам, как только он нажмёт Start." % ADMIN_USERNAME)
+        send(uid, "🎉 <b>Заказ №%d оформлен!</b>\n\n%s\n\n%s" % (oid, text, info),
+             [[btn("🛍 Новый заказ", "new")]])
         clean(uid)
     elif act == "new":
         storefront(uid, u)
