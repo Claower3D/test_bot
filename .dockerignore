@@ -1,0 +1,5 @@
+token.txt
+orders.db*
+__pycache__/
+.git
+.env
