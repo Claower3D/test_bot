@@ -17,6 +17,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 # ===================== НАСТРОЙКИ =====================
 ADMIN_USERNAME = "avlvdeni"   # кому приходят заказы (без @)
+# Кто может подключить бота к группе (без @). Другим нельзя: в заказах есть контакты.
+GROUP_OWNERS = ["avlvdeni", "Claower"]
 CURRENCY = "₪"
 
 # Код товара (слева) должен быть уникальным. Не меняйте его у старых товаров.
@@ -404,6 +406,75 @@ def deliver_orders():
             db.execute("UPDATE orders SET sent=1 WHERE id=?", (o["id"],))
 
 
+def setting(key, value=None):
+    """Читает настройку, а если передано значение - записывает."""
+    if value is not None:
+        with db:
+            db.execute("REPLACE INTO settings VALUES(?,?)", (key, str(value)))
+        return str(value)
+    r = db.execute("SELECT v FROM settings WHERE k=?", (key,)).fetchone()
+    return r["v"] if r else ""
+
+
+def deliver_group():
+    """Дублирует новые заказы в группу. Сбой в группе не мешает получателю."""
+    group = setting("group")
+    if not group:
+        return
+    for o in db.execute("SELECT * FROM orders WHERE id>? ORDER BY id",
+                        (int(setting("group_last") or 0),)).fetchall():
+        try:
+            m = send(int(group), order_text(o))
+        except (ApiError, OSError) as e:
+            print("Заказ №%d не ушёл в группу: %s" % (o["id"], e))
+            return
+        setting("group_msg:%d" % o["id"], "%s:%s" % (group, m["message_id"]))
+        setting("group_last", o["id"])
+
+
+def update_group(o):
+    """Обновляет статус заказа в группе."""
+    chat, _, msg_id = setting("group_msg:%d" % o["id"]).partition(":")
+    if chat:
+        try:
+            api("editMessageText", chat_id=int(chat), message_id=int(msg_id),
+                text=order_text(o), parse_mode="HTML")
+        except (ApiError, OSError) as e:
+            print("Статус в группе не обновился:", e)
+
+
+def bind_group(chat, frm):
+    if (frm.get("username") or "").lower() not in [x.lower() for x in GROUP_OWNERS]:
+        print("Группу «%s» пытался подключить посторонний" % chat.get("title", ""))
+        return
+    if setting("group") == str(chat["id"]):
+        return
+    last = db.execute("SELECT MAX(id) FROM orders").fetchone()[0] or 0
+    setting("group", chat["id"])
+    setting("group_last", last)     # старые заказы в группу не шлём
+    send(chat["id"], "✅ Группа подключена. Новые заказы будут приходить и сюда.")
+
+
+def on_member(m):
+    """Бота добавили в группу или удалили из неё."""
+    chat, status = m["chat"], m["new_chat_member"]["status"]
+    if chat["type"] not in ("group", "supergroup"):
+        return
+    if status in ("member", "administrator"):
+        bind_group(chat, m["from"])
+    elif status in ("left", "kicked") and setting("group") == str(chat["id"]):
+        with db:
+            db.execute("DELETE FROM settings WHERE k='group'")
+
+
+def on_group_message(m):
+    if m.get("migrate_to_chat_id"):      # группа стала супергруппой, у неё новый id
+        if setting("group") == str(m["chat"]["id"]):
+            setting("group", m["migrate_to_chat_id"])
+    elif (m.get("text") or "").split("@")[0].strip() == "/group" and "from" in m:
+        bind_group(m["chat"], m["from"])
+
+
 def create_order(u, frm):
     name = html.escape((frm.get("first_name", "") + " " + frm.get("last_name", "")).strip() or "Без имени")
     who = '<a href="tg://user?id=%d">%s</a>' % (frm["id"], name)
@@ -469,6 +540,9 @@ def admin_panel(uid):
 
 
 def on_message(m):
+    if m["chat"]["type"] in ("group", "supergroup"):
+        on_group_message(m)
+        return
     if m["chat"]["type"] != "private" or "from" not in m:
         return
     frm, uid = m["from"], m["from"]["id"]
@@ -572,6 +646,7 @@ def on_callback(q, draw=True):
         text = cart_text(u) + ("\n💬 " + html.escape(u["comment"]) if u["comment"] else "")
         oid = create_order(u, frm)
         deliver_orders()
+        deliver_group()
         if get_order(oid)["sent"]:
             info = "✅ Передал @%s. Напишу, когда заказ примут." % ADMIN_USERNAME
         else:
@@ -632,6 +707,7 @@ def change_status(uid, msg_id, arg):
                 db.execute("UPDATE stock SET n=n+? WHERE code=?", (q, codes.get(name)))
     o = get_order(o["id"])
     show(uid, msg_id, order_text(o), order_rows(o), temp=False)
+    update_group(o)
     try:
         send(o["user_id"], "Заказ №%d: %s" % (o["id"], STATUS[new]))
     except ApiError:
@@ -655,6 +731,8 @@ def user_of(update):
 def handle(update, later=()):
     if "message" in update:
         on_message(update["message"])
+    elif "my_chat_member" in update:
+        on_member(update["my_chat_member"])
     elif "callback_query" in update:
         # при быстрых нажатиях считаем все, а экран обновляем один раз
         key = qty_key(update)
@@ -719,7 +797,7 @@ def main():
     while True:
         try:
             updates = api("getUpdates", offset=offset, timeout=30,
-                          allowed_updates=["message", "callback_query"])
+                          allowed_updates=["message", "callback_query", "my_chat_member"])
         except (ApiError, OSError, ValueError) as e:
             if str(e).startswith("409"):
                 print("Бот запущен ещё где-то (другое окно или Railway). Оставь только один.")
@@ -736,6 +814,7 @@ def main():
         if time.time() - last_retry > 60:
             last_retry = time.time()
             deliver_orders()
+            deliver_group()
         if code_changed(started):
             try:        # отмечаем обработанные сообщения, чтобы они не пришли снова
                 api("getUpdates", offset=offset, timeout=0)
